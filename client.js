@@ -3,6 +3,11 @@
  * card (options + free text per question) and submits the answers as the user's
  * next message.
  *
+ * The card is a turn-level Chat node, not a tool body: Compact and Standard
+ * fold tool bodies into a collapsed Work details group, which would hide an
+ * interactive question. The Tool call keeps only a compact summary row for the
+ * details view.
+ *
  * No DSH package is imported: React comes from the browser module table, and the
  * composer is driven through the slot's own `inputActions`. Styling uses the
  * host theme tokens (`--dsw-alias-*`) so the card follows light and dark themes.
@@ -12,6 +17,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    const DECISION_KIND = 'matt-flow-decision'
 
     const CSS = `
 .mf-card { display:flex; flex-direction:column; gap:18px; padding:16px 18px; box-sizing:border-box;
@@ -19,6 +25,7 @@ window.__ModuleLoader__.load({
   font-size:13px; line-height:1.5; color:var(--dsw-alias-label-primary); }
 .mf-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; }
 .mf-kicker { font-size:12px; color:var(--dsw-alias-label-secondary); }
+.mf-tool-note { display:flex; align-items:center; padding:2px 0; }
 .mf-progress { font-size:12px; color:var(--dsw-alias-label-secondary); font-variant-numeric:tabular-nums; }
 .mf-q { display:flex; flex-direction:column; gap:9px; }
 .mf-title { font-size:14px; font-weight:600; line-height:1.45; }
@@ -106,19 +113,6 @@ window.__ModuleLoader__.load({
 .mf-action:hover { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-brand-primary); }
 `
 
-    /** Compact, bounded rendering of an unknown value for the diagnostic block. */
-    function safeText(value) {
-      if (value === undefined) return '(undefined)'
-      if (value === null) return '(null)'
-      if (typeof value === 'string') return value.length > 300 ? `${value.slice(0, 300)}…` : value
-      try {
-        const text = JSON.stringify(value)
-        return text && text.length > 300 ? `${text.slice(0, 300)}…` : String(text)
-      } catch {
-        return '(unserializable)'
-      }
-    }
-
     /** One candidate value as an object; the wire also carries the call as a JSON string. */
     function asObject(value) {
       if (typeof value === 'function') {
@@ -195,33 +189,17 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function FlowAskCard(props) {
-      const block = props.block
-      const inputActions = props.inputActions
-      const args = readArgs(props)
-      const questions = Array.isArray(args && args.questions) ? args.questions : []
+    /**
+     * The card body. `questions` comes from the durable flow_ask call arguments;
+     * `inputActions` belongs to the holding Session so submitting writes the
+     * draft and sends it as the user's next message.
+     */
+    function DecisionCard({ questions, inputActions }) {
       const [chosen, setChosen] = React.useState({})
       const [notes, setNotes] = React.useState({})
       const [sent, setSent] = React.useState(false)
 
-      if (questions.length === 0) {
-        const preparing = block && block.phase === 'preparing'
-        return h('div', { className: 'mf-card' }, [
-          h('style', { key: 'css' }, CSS),
-          h('div', { key: 'note', className: 'mf-kicker' },
-            preparing ? '决策卡准备中…' : '决策卡参数读取失败，请直接回复选项。'),
-          preparing ? null : h('details', { key: 'diag', className: 'mf-diag' }, [
-            h('summary', { key: 'sum' }, '诊断信息'),
-            h('pre', { key: 'pre', className: 'mf-plain' }, [
-              `block keys: ${block ? Object.keys(block).join(', ') : '(no block)'}`,
-              `phase: ${block && block.phase ? block.phase : '(none)'}`,
-              `args: ${safeText(block && block.args)}`,
-              `argsRaw: ${safeText(block && block.argsRaw)}`,
-              `call: ${safeText(block && block.call)}`,
-            ].join('\n')),
-          ]),
-        ])
-      }
+      if (questions.length === 0) return null
 
       const answered = questions.filter((_, index) => Boolean(chosen[index])).length
       const canSend = !sent && typeof inputActions?.setDraft === 'function' && typeof inputActions?.submit === 'function'
@@ -277,6 +255,95 @@ window.__ModuleLoader__.load({
           ? null
           : h('pre', { key: 'fallback', className: 'mf-plain' }, compose(questions, chosen, notes)),
       ])
+    }
+
+    /** Whether the user has replied after the flow_ask call; the card then stands down. */
+    function hasUserReplyAfter(snapshot, seq) {
+      const nodes = snapshot && snapshot.legacy && Array.isArray(snapshot.legacy.nodes) ? snapshot.legacy.nodes : []
+      return nodes.some((node) => (node.kind === 'user' || node.kind === 'steering')
+        && typeof node.seq === 'number' && node.seq > seq)
+    }
+
+    /** The interactive card while no user reply follows the call. */
+    function FlowAskLiveCard(props) {
+      const useChat = props.useChat
+      const replied = typeof useChat === 'function'
+        ? useChat((snapshot) => hasUserReplyAfter(snapshot, props.anchorSeq))
+        : false
+      if (replied) return null
+      return h(DecisionCard, { questions: props.questions, inputActions: props.inputActions })
+    }
+
+    /** Chat row for one flow_ask call; stays outside the folded Work details group. */
+    function FlowAskNode(props) {
+      const data = props.node && props.node.data
+      const questions = data && Array.isArray(data.questions) ? data.questions : []
+      if (questions.length === 0) return null
+      return h(FlowAskLiveCard, {
+        questions,
+        inputActions: props.inputActions,
+        useChat: props.useChat,
+        anchorSeq: typeof props.node?.anchorSeq === 'number' ? props.node.anchorSeq : 0,
+      })
+    }
+
+    /**
+     * The Tool call row is no longer the card: Work details folds it away in
+     * Compact and Standard. Keep a one-line carrier for the tool trace.
+     */
+    function FlowAskToolView(props) {
+      const args = readArgs(props)
+      const questions = Array.isArray(args && args.questions) ? args.questions : []
+      const preparing = props.block && props.block.phase === 'preparing'
+      const label = preparing
+        ? '决策卡准备中…'
+        : questions.length > 0
+          ? `决策卡：${questions.length} 个问题（在对话中的卡片作答）`
+          : '决策卡'
+      return h('div', { className: 'mf-tool-note' }, [
+        h('style', { key: 'css' }, CSS),
+        h('span', { key: 'label', className: 'mf-kicker' }, label),
+      ])
+    }
+
+    /**
+     * One flow_ask call becomes a first-class Chat row at turn level. The Tool
+     * call itself stays inside the Work details disclosure, so the card row must
+     * sit outside it to stay visible while the turn is folded.
+     */
+    const decisionNode = {
+      kind: DECISION_KIND,
+      target: 'chat',
+      match(event) {
+        if (event && event.type === 'tool/call' && event.data && event.data.name === 'flow_ask') {
+          return { id: String(event.data.callId), role: 'start' }
+        }
+        return null
+      },
+      start(_context, match) {
+        const raw = match && match.event && match.event.data ? match.event.data.arguments : undefined
+        const args = asObject(raw) || {}
+        const questions = Array.isArray(args.questions) ? args.questions : []
+        return { feature: typeof args.feature === 'string' ? args.feature : '', questions }
+      },
+      update(context) {
+        return context.state
+      },
+      buildViewNode(context) {
+        const state = context.state || {}
+        if (!Array.isArray(state.questions) || state.questions.length === 0) return null
+        return {
+          key: context.key,
+          id: context.id,
+          kind: DECISION_KIND,
+          target: 'chat',
+          anchorSeq: context.start?.event?.seq ?? 0,
+          location: context.start?.location ?? { kind: 'unresolved' },
+          groupTree: 'turn',
+          visibility: 'visible',
+          data: { feature: state.feature || '', questions: state.questions },
+        }
+      },
     }
 
     /**
@@ -503,17 +570,22 @@ window.__ModuleLoader__.load({
 
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'uiConversation'],
       apply(ctx) {
+        ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+          name: 'conversation.chat.node',
+          key: DECISION_KIND,
+        }, FlowAskNode))
         ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
           name: 'tool.call.toolview',
           key: 'flow_ask',
-        }, FlowAskCard))
+        }, FlowAskToolView))
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',
           id: 'matt-flow-stage',
           order: 50,
         }, StageChip))
+        ctx.uiConversation.events.register(decisionNode)
       },
     }
   },

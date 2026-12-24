@@ -180,11 +180,11 @@ If the call comes back with an error, read it: it says whether the user refused,
 
 1. **grill** — load \`grilling\` and \`domain-modeling\`, which together are what the user-facing \`/grill-with-docs\` runs. Interview until the frontier is empty: facts are yours to find, decisions are the user's. No code and no spec yet. Write terms into \`CONTEXT.md\` and hard-to-reverse choices into \`docs/adr/\` as they settle, but create those files lazily — with no new term and no such decision, write neither.
 
-When a decision can be answered by picking one of two to four options, put it on a card with \`flow_ask\` instead of writing it as prose: at most three questions per call, each option one short line, the recommended one first. The user's submission arrives as their next message; record the settled decisions in \`.scratch/<feature>/decisions.md\` before advancing to \`spec\`.
+When a decision can be answered by picking one of two to four options, put it on a card with \`flow_ask\` instead of writing it as prose: at most three questions per call, each option one short line, the recommended one first. The user's submission arrives as their next message; record the settled decisions in \`.scratch/<feature>/decisions.md\` before advancing to \`spec\`. \`flow_ask\` ends the turn itself: do not call any other tool or start the next step until the user's answer arrives as the next message.
 
 Prefer \`flow_ask\` over the built-in \`ask_user_question\` whenever an answer needs both a choice and a value — "pick a naming strategy, then give me the actual name", "choose the retry policy, then the count". The built-in card advances the moment a single choice is clicked, so the user never reaches the field; and in a single-select question its text answer clears the choice, so the two cannot be given together. \`flow_ask\` keeps them separate: the option and the note are submitted as one batch. Reserve \`ask_user_question\` for a plain choice with nothing to add.
 2. **spec** — agree the test boundaries with the user first, then write \`.scratch/<feature>/spec.md\`: problem, solution, user stories, decisions, test boundaries, out of scope. Base it on the settled decisions; do not re-interview.
-3. **tickets** — draft the breakdown, then put the granularity to the user before writing any file: how many tickets, and whether each one is small enough to finish in one fresh context window. Only after they agree, write \`.scratch/<feature>/issues/NN-slug.md\`. One vertical slice per ticket that leaves the product working, each declaring \`blocked-by:\`. When you write Chinese, name one ticket 任务单 and the stage 任务. Never write 拆票, 工单, or use 票 as shorthand — 工单 reads as a support ticket, and the other two are not words.
+3. **tickets** — draft the breakdown, then put the granularity to the user before writing any file: how many tickets, and whether each one is small enough to finish in one fresh context window. Only after their answer to the card arrives and they agree, write \`.scratch/<feature>/issues/NN-slug.md\`. One vertical slice per ticket that leaves the product working, each declaring \`blocked-by:\`. When you write Chinese, name one ticket 任务单 and the stage 任务. Never write 拆票, 工单, or use 票 as shorthand — 工单 reads as a support ticket, and the other two are not words.
 4. **implement** — one ticket per pass. Load \`tdd\`; work at the pre-agreed seams; typecheck and run that ticket's tests; no scope creep. Review is part of this stage, not a stage of its own: review a ticket (load \`code-review\` for both axes — Standards and Spec) and commit as you finish it, or let a subagent review while you start the next ticket. Move to \`done\` only when every ticket is implemented, reviewed and committed.
 5. **done** — wrap up: confirm every ticket is closed, nothing is left uncommitted, and say what the round produced. This is a record of an ending, not more work.
 
@@ -652,7 +652,7 @@ function buildAskTool() {
   return {
     name: 'flow_ask',
     description:
-      'Ask the user to settle up to three decisions. Renders an interactive card in the conversation with selectable options and a free-text field; the user submits one batch, which arrives as their next message. Use it in the grill phase instead of writing the questions as prose. This tool does not wait: end your turn after calling it. Chinese wording inside the card: one ticket is 任务单 and the stage is 任务; never write 拆票, 工单, or 票 as shorthand.',
+      'Ask the user to settle up to three decisions. Renders an interactive card in the conversation with selectable options and a free-text field; the user submits one batch, which arrives as their next message. Use it in the grill phase instead of writing the questions as prose. Calling it ends the current turn: do not call any other tool or start the next step until the user answers. Chinese wording inside the card: one ticket is 任务单 and the stage is 任务; never write 拆票, 工单, or 票 as shorthand.',
     parameters: ASK_PARAMETERS,
     output: {
       schema: ASK_OUTPUT_SCHEMA,
@@ -661,7 +661,7 @@ function buildAskTool() {
         text: `决策卡已显示：${value.feature}，${value.questions} 个问题待选择`
       }]
     },
-    async execute(args) {
+    async execute(args, exec) {
       const feature = String(args.feature ?? '').trim()
       if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(feature)) {
         throw new Error('invalid feature slug: use lowercase letters, digits and single hyphens')
@@ -675,6 +675,9 @@ function buildAskTool() {
         if (options.length > 4) throw new Error(`question "${question?.title ?? ''}" allows at most four options`)
       }
       mark(APPLY_LOG, `flow_ask served ${feature} with ${questions.length} question(s)`)
+      // The card is a terminal tool result. Ending the turn here keeps the
+      // model from starting another step before the user has submitted.
+      if (exec && typeof exec.concludeTurn === 'function') exec.concludeTurn()
       return {
         feature,
         questions: questions.length,
@@ -974,6 +977,7 @@ const FLOW_VIEW_SCHEMA = {
   parse(value) {
     if (value === null || value === undefined) return null
     if (typeof value !== 'object') throw new Error('matt-flow projection: expected an object or null')
+    if (value.awaitingReply === true && value.feature === undefined && value.stage === undefined) return value
     if (typeof value.feature !== 'string' || typeof value.stage !== 'string') {
       throw new Error('matt-flow projection: feature and stage must be strings')
     }
@@ -994,7 +998,7 @@ function firstTextBlock(message) {
   return ''
 }
 
-/** Internal fold state: the last known flow plus the call awaiting its result. */
+/** Internal fold state: the last flow, the pending stage call, and an open decision card. */
 const FLOW_STATE_SCHEMA = {
   parse(value) {
     if (!value || typeof value !== 'object') throw new Error('matt-flow state: expected an object')
@@ -1002,7 +1006,12 @@ const FLOW_STATE_SCHEMA = {
     if (flow !== null && (typeof flow.feature !== 'string' || typeof flow.stage !== 'string')) {
       throw new Error('matt-flow state: flow must carry feature and stage')
     }
-    return { pendingCallId: typeof value.pendingCallId === 'string' ? value.pendingCallId : null, flow }
+    return {
+      pendingCallId: typeof value.pendingCallId === 'string' ? value.pendingCallId : null,
+      flow,
+      pendingAskCallId: typeof value.pendingAskCallId === 'string' ? value.pendingAskCallId : null,
+      awaitingReply: value.awaitingReply === true,
+    }
   }
 }
 
@@ -1010,20 +1019,36 @@ const FLOW_STATE_SCHEMA = {
 const FLOW_PROJECTION = {
   key: 'matt-flow',
   stateSchema: FLOW_STATE_SCHEMA,
-  stateVersion: 2,
-  init: () => ({ pendingCallId: null, flow: null }),
+  stateVersion: 3,
+  init: () => ({ pendingCallId: null, flow: null, pendingAskCallId: null, awaitingReply: false }),
   apply: (state, event) => {
-    // Pair the call first: only a flow_stage callId may consume the next result,
-    // so unrelated tool output can never be mistaken for workflow state.
+    // A human reply answers the open card. Time-context notices also arrive as
+    // user/message with role user; only source.kind === 'user' is the human.
+    if (event.type === 'user/message') {
+      const source = event.data && event.data.source
+      if (!state.awaitingReply || !source || source.kind !== 'user') return state
+      return { ...state, awaitingReply: false, pendingAskCallId: null }
+    }
+    // Pair each call first: only a flow_stage/flow_ask callId may consume the
+    // next result, so unrelated tool output can never be mistaken for state.
     if (event.type === 'tool/call') {
       const data = event.data || {}
+      if (data.name === 'flow_ask' && typeof data.callId === 'string') {
+        return { ...state, pendingAskCallId: data.callId, awaitingReply: true }
+      }
       if (data.name !== 'flow_stage' || typeof data.callId !== 'string') return state
-      return { pendingCallId: data.callId, flow: state.flow }
+      return { ...state, pendingCallId: data.callId }
     }
     if (event.type !== 'tool/result') return state
 
     const data = event.data || {}
     const message = data.message || {}
+    if (state.pendingAskCallId !== null && message.toolCallId === state.pendingAskCallId) {
+      // A failed flow_ask made no usable card, so it must not hold the turn.
+      return message.isError === true
+        ? { ...state, pendingAskCallId: null, awaitingReply: false }
+        : { ...state, pendingAskCallId: null }
+    }
     if (state.pendingCallId === null || message.toolCallId !== state.pendingCallId) return state
 
     const meta = data.meta || {}
@@ -1036,13 +1061,14 @@ const FLOW_PROJECTION = {
     // upgraded profile lights the bar from history.
     if (!payload) {
       const match = /^([a-z0-9][a-z0-9-]{0,63}): ([a-z]+)\b/.exec(firstTextBlock(message))
-      if (!match) return { pendingCallId: null, flow: state.flow }
+      if (!match) return { ...state, pendingCallId: null }
       payload = { feature: match[1], stage: match[2], gates: [] }
     }
 
     const stage = normalizeStage(payload.stage)
     const index = STAGES.indexOf(stage)
     return {
+      ...state,
       pendingCallId: null,
       flow: {
         feature: payload.feature,
@@ -1057,7 +1083,10 @@ const FLOW_PROJECTION = {
   },
   wire: {
     viewSchema: FLOW_VIEW_SCHEMA,
-    view: (state) => state.flow,
+    view: (state) => {
+      if (!state.awaitingReply) return state.flow
+      return state.flow === null ? { awaitingReply: true } : { ...state.flow, awaitingReply: true }
+    },
   },
 }
 
@@ -1102,6 +1131,30 @@ export function apply(ctx, config) {
   ctx.effect(() => tools.register(buildAskTool()))
   ctx.effect(() => tools.register(buildSkillsTool()))
   mark(APPLY_LOG, 'flow_stage, flow_ask and flow_skills registered')
+
+  // A terminal result stops the loop after this step, not its remaining tool
+  // calls. Deny any other tool while a flow_ask card awaits the user's answer.
+  if (typeof tools.guard === 'function') {
+    ctx.effect(() => tools.guard((exec) => {
+      if (!exec || exec.name === 'flow_ask') return undefined
+      const session = exec.agent && exec.agent.session
+      if (!session) return undefined
+      const service = ctx.get('sessionProjections')
+      if (!service || typeof service.snapshot !== 'function') return undefined
+      let view
+      try {
+        const snapshot = service.snapshot(session, ['matt-flow'])
+        view = snapshot && snapshot.values ? snapshot.values['matt-flow'] : undefined
+      } catch {
+        return undefined
+      }
+      if (!view || view.awaitingReply !== true) return undefined
+      return 'flow_ask is waiting for the user\'s answer: stop and wait for their next message before calling any tool.'
+    }), 'dsh-matt-flow: flow_ask wait guard')
+    mark(APPLY_LOG, 'flow_ask wait guard registered')
+  } else {
+    mark(APPLY_LOG, 'no tools.guard; flow_ask waits only via concludeTurn')
+  }
 
   // A refusal, not a hint. Until the repo configuration exists, every tool but
   // the two that can fix that is denied — including reads, so the model cannot

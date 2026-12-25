@@ -175,5 +175,48 @@ await fire()
 ok('pushing that commit lets the same step boundary auto-close it', await waitFor(() => appended.length > beforeG))
 ok('the second notice names the second feature', appended.at(-1)?.data?.source?.feature === G)
 
+// --- a multi-repo feature: the cwd is in sync while the ticket repo is not ---
+const H = 'multi-repo-flow'
+const REPO = 'svc-a'
+const repoDir = join(WORK, REPO)
+await mkdir(join(repoDir, 'src'), { recursive: true })
+await writeFile(join(repoDir, 'src', 'a.txt'), 'one\n', 'utf8')
+const gitRepo = (...args) => execFileSync('git', ['-C', repoDir, ...args], { stdio: 'ignore' })
+gitRepo('init', '-q')
+gitRepo('config', 'user.email', 'test@example.com')
+gitRepo('config', 'user.name', 'Test')
+gitRepo('add', '-A')
+gitRepo('commit', '-qm', 'repo start')
+const repoRemote = await mkdtemp(join(tmpdir(), 'matt-flow-remote-svc-'))
+gitRepo('init', '--bare', '-q', repoRemote)
+gitRepo('remote', 'add', 'origin', repoRemote)
+gitRepo('push', '-q', '-u', 'origin', 'HEAD')
+
+await mkdir(join(WORK, '.scratch', H, 'issues'), { recursive: true })
+await writeFile(join(WORK, '.scratch', H, 'issues', '01-a.md'),
+  '# 01\n\n**Status:** done\nRepo: svc-a\n', 'utf8')
+await writeFile(join(WORK, '.scratch', H, 'flow.json'),
+  JSON.stringify({ feature: H, stage: 'implement', updatedAt: new Date().toISOString(), history: [] }, null, 2) + '\n', 'utf8')
+state = implementState(H)
+const beforeH = appended.length
+
+await writeFile(join(repoDir, 'src', 'a.txt'), 'two\n', 'utf8')
+gitRepo('add', '-A')
+gitRepo('commit', '-qm', 'feature in the ticket repo')
+const multiStatus = await flowTool.execute({ action: 'status', feature: H }, exec)
+const multiGate = multiStatus.gates.find((g) => g.stage === 'done')
+ok('the done gate checks the repo a ticket names, not just the session cwd',
+  multiGate.ready === false && multiGate.requirement.includes('svc-a') && multiGate.requirement.includes('没有推送'),
+  JSON.stringify(multiGate))
+await fire()
+await sleep(400)
+ok('a commit only pushed in another repo still blocks the auto transition', appended.length === beforeH)
+
+gitRepo('push', '-q')
+await fire()
+ok('pushing the ticket repo lets the same step boundary auto-close it',
+  await waitFor(() => appended.length > beforeH))
+ok('the third notice names the third feature', appended.at(-1)?.data?.source?.feature === H)
+
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

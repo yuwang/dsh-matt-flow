@@ -141,11 +141,11 @@ dsh plugin --profile desktop add /path/to/dsh-matt-flow
 | `spec` | `evidence` 写明拷问收口了什么决策；且 `docs/agents/issue-tracker.md` 存在 |
 | `tickets` | `.scratch/<feature>/spec.md` 存在且 ≥ 200 字符 |
 | `implement` | `.scratch/<feature>/issues/` 下至少 1 个 `.md` |
-| `done` | 所有 `.scratch/<feature>/issues/*.md` 的 `Status:` 都是 `done`，且当前分支已推送到上游（没有未推送的提交） |
+| `done` | 所有 `.scratch/<feature>/issues/*.md` 的 `Status:` 都是 `done`，且任务单 `Repo:` / `Repos:` 指定的各仓库当前分支（没写则会话 cwd 仓库）都已推送到上游 |
 
 新会话还有一个宿主兜底：在 `flow_stage` 第一次调用、把阶段状态建出来之前，Matt Flow 会话里的其它工具调用会被一律拒绝（只放行 `flow_stage` 和 `flow_skills`）。模型必须先 `flow_stage status` 建出状态，输入框的进度胶囊也才会出现——提示词只是软约束，这一步少了，模型可能直接开始写代码，整个流程和进度条都不会有。
 
-`done`（收尾）是**自动**到达的：一步结束后检查这两项，满足就由宿主写 `flow.json`、把阶段投影到 `收尾`，不需要模型再调用 `flow_stage advance`。到达时宿主还会在会话里注入一条来源为 `matt-flow` 的上下文通知（不是用户消息），让模型知道该做最后汇报；它不会放行 `flow_ask` 的等待。推送检查只看当前分支的上游和 `@{u}..HEAD`（只读地跑 `git rev-parse` / `git rev-list`），不要求整个工作区干净——别的会话可能还留着未提交的改动。
+`done`（收尾）是**自动**到达的：一步结束后检查这两项，满足就由宿主写 `flow.json`、把阶段投影到 `收尾`，不需要模型再调用 `flow_stage advance`。到达时宿主还会在会话里注入一条来源为 `matt-flow` 的上下文通知（不是用户消息），让模型知道该做最后汇报；它不会放行 `flow_ask` 的等待。推送检查只读地跑 `git rev-parse` / `git rev-list`，看上游和 `@{u}..HEAD`，不要求整个工作区干净——别的会话可能还留着未提交的改动。任务单里写了 `Repo:` / `Repos:` 的，会逐个检查这些仓库的当前分支（多仓任务就是这样）；没写时退回检查会话 cwd 的仓库。
 
 任务单的 `Status: done` 是「编码完成、评审完成、已提交推送」的记录；这里和其它前置条件一样只校验**能校验的部分**，不假装验证「测试真跑过了」。其余阶段看文件是否存在、内容是否够量、evidence 是否非空；evidence 由模型自己写，留在 `flow.json` 的 history 里。
 

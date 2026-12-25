@@ -26,7 +26,7 @@ import { join } from 'node:path'
 export const name = 'matt-flow'
 
 /** Bumped with package.json; the startup breadcrumbs carry it so a stale module is visible. */
-const PLUGIN_VERSION = '0.8.1'
+const PLUGIN_VERSION = '0.8.2'
 
 /** Startup breadcrumbs, so a "never started" report can be told apart from a silent no-op. */
 const LOG_DIR = tmpdir()
@@ -274,9 +274,33 @@ function ticketStatus(text) {
 }
 
 /**
+ * Read the optional Repo/Repos line of a ticket: the repository (or sibling
+ * repositories under the session cwd) whose branch the ticket changed. Older
+ * tickets have no such line; the caller then falls back to the session cwd.
+ * @param {string} text ticket file contents
+ * @returns {string[]} repository paths, relative to the session cwd
+ */
+function ticketRepos(text) {
+  if (typeof text !== 'string') return []
+  const line = text.split(/\r?\n/).find((candidate) => (
+    /^\s*\*{0,2}\s*repos?\b/i.test(candidate) && /[:：]/.test(candidate)
+  ))
+  if (!line) return []
+  const value = line.slice(line.search(/[:：]/) + 1)
+    .replace(/\*/g, '')
+    .replace(/`/g, '')
+    .replace(/[（(][^）)]*[）)]/g, ' ')
+  return value.split(/[\s,，、;；]+/)
+    .map((name) => name.trim())
+    .filter((name) => /^[A-Za-z0-9._/-]+$/.test(name)
+      && !name.startsWith('/')
+      && !name.split('/').includes('..'))
+}
+
+/**
  * Read every markdown ticket's status, in file-name order.
  * @param {string} issuesDir absolute issues directory
- * @returns {Promise<Array<{file: string, status: string | null}>>}
+ * @returns {Promise<Array<{file: string, status: string | null, repos: string[]}>>}
  */
 async function readTicketStatuses(issuesDir) {
   let entries
@@ -293,7 +317,7 @@ async function readTicketStatuses(issuesDir) {
   const tickets = []
   for (const file of files) {
     const text = await readFile(join(issuesDir, file), 'utf8')
-    tickets.push({ file, status: ticketStatus(text) })
+    tickets.push({ file, status: ticketStatus(text), repos: ticketRepos(text) })
   }
   return tickets
 }
@@ -363,8 +387,10 @@ async function readPushState(cwd) {
 
 /**
  * The objective precondition for 收尾: every ticket says Status: done, and the
- * current branch is pushed. A ticket marked done is the record that it was
- * implemented and reviewed; this function can only check the record and git.
+ * branch(es) its Repo lines name are pushed. With no Repo line, the session
+ * cwd is the repository concerned. A ticket marked done is the record that it
+ * was implemented and reviewed; this function can only check that record and
+ * git.
  * @param {string} cwd repository directory the session works in
  * @param {string} dir absolute feature directory
  * @returns {Promise<{ready: boolean, requirement: string}>}
@@ -379,7 +405,13 @@ async function doneVerdict(cwd, dir) {
     const list = open.map((ticket) => `${ticket.file}（${ticket.status ?? '没有 Status 行'}）`).join('、')
     return { ready: false, requirement: `还有 ${open.length} 张任务单未 done：${list}` }
   }
-  return readPushState(cwd)
+  const repoNames = [...new Set(tickets.flatMap((ticket) => ticket.repos))]
+  if (repoNames.length === 0) return readPushState(cwd)
+  for (const name of repoNames) {
+    const push = await readPushState(join(cwd, name))
+    if (!push.ready) return { ready: false, requirement: `${name}：${push.requirement}` }
+  }
+  return { ready: true, requirement: `已推送：${repoNames.join('、')}` }
 }
 
 /**

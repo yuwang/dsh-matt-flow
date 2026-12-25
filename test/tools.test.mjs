@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtemp } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
 
 // The flow refuses to run without its skills, so the suite is faked here rather
 // than required on the machine: tests must not depend on what the user installed.
@@ -101,7 +102,23 @@ await writeFile(join(featureDir, 'issues', '01-retry-policy.md'), 'blocked-by: n
 const a4 = await call({ action: 'advance', feature: F, to: 'implement', evidence: 'fly' })
 ok('tickets->implement ok with one ticket', a4.stage === 'implement')
 
-await rejects('implement->done needs evidence', () => call({ action: 'advance', feature: F, to: 'done', evidence: '' }), 'precondition')
+await rejects('implement->done blocked while a ticket is not done', () => call({ action: 'advance', feature: F, to: 'done', evidence: '' }), '未 done')
+await writeFile(join(featureDir, 'issues', '01-retry-policy.md'), '**Status:** done\n\n- [x] done\n', 'utf8')
+await rejects('implement->done blocked before the branch is a pushed git checkout', () => call({ action: 'advance', feature: F, to: 'done', evidence: '' }), 'git 仓库')
+const remote = await mkdtemp(join(tmpdir(), 'matt-flow-remote-'))
+const git = (...args) => execFileSync('git', ['-C', WORK, ...args], { stdio: 'ignore' })
+git('init', '-q')
+git('config', 'user.email', 'test@example.com')
+git('config', 'user.name', 'Test')
+git('add', '-A')
+git('commit', '-qm', 'implemented ticket')
+git('init', '--bare', '-q', remote)
+git('remote', 'add', 'origin', remote)
+git('push', '-q', '-u', 'origin', 'HEAD')
+const readyStatus = await call({ action: 'status', feature: F })
+ok('done gate becomes ready once every ticket is done and pushed',
+  readyStatus.stage === 'implement' && readyStatus.gates.find(g => g.stage === 'done')?.ready === true,
+  JSON.stringify(readyStatus.gates.find(g => g.stage === 'done')))
 const a6 = await call({ action: 'advance', feature: F, to: 'done', evidence: 'implemented, reviewed, committed' })
 ok('implement->done ok', a6.stage === 'done' && !('next' in a6))
 await rejects('review is no longer a stage', () => call({ action: 'advance', feature: F, to: 'review', evidence: 'x' }), 'unknown target')

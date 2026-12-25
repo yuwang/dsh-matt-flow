@@ -23,7 +23,7 @@
 |---|---|
 | `preset-matt` | 新增一个 agent 预设 `matt-flow`，插件集即官方 `standard` 预设 + 本包的 `matt-flow` 插件。在新建会话的预设选择器里出现。 |
 | 系统提示词段落 `matt-flow` | 告诉模型：哪些技能它能自己 `skill` 加载（`grilling`/`tdd`/`code-review`/`diagnosing-bugs`…），哪些只能由你 `/命令` 触发（`/to-spec`、`/to-tickets`…），以及 拷问 → 规范 → 任务 → 实现 → 收尾 的顺序、每阶段该做什么。评审不是独立阶段，它在实现里完成。 |
-| 工具 `flow_stage` | 记录并推进某个 feature 的阶段，落盘到 `.scratch/<feature>/flow.json`。前进必须逐级、且要满足前置条件；回退（返工）允许。 |
+| 工具 `flow_stage` | 记录并推进某个 feature 的阶段，落盘到 `.scratch/<feature>/flow.json`。前进必须逐级、且要满足前置条件；回退（返工）允许。所有任务单 `Status:` 为 `done` 且当前分支已推送时，宿主会自动把「实现」推进到「收尾」。 |
 | 工具 `flow_ask` + 决策卡（`client.js`） | 拷问阶段把决策做成对话里的卡片：每题一组选项加一个补充输入框，一次最多三题。点「提交选择」后，答案作为你的下一条消息发出，模型接着往下走。卡片由本包自己的浏览器模块渲染，**不依赖 dsh-genui**；它是一条 Turn 级 Chat 节点，不随 Work details 折叠消失，工具行只保留一行提示，用户回复后旧卡片自动隐藏。调用 `flow_ask` 会直接结束当前轮次，用户回答前其它工具调用会被拒绝。 |
 | 工具 `flow_skills` + 阶段胶囊（`client.js`） | `flow_skills` 报告那 24 个技能装没装；胶囊在输入框工具行左侧，显示当前阶段、第几步、**正在运行哪些子代理**。点开浮层看每个阶段的说明和前置条件。只在 Matt 预设的会话里出现。 |
 
@@ -141,9 +141,11 @@ dsh plugin --profile desktop add /path/to/dsh-matt-flow
 | `spec` | `evidence` 写明拷问收口了什么决策；且 `docs/agents/issue-tracker.md` 存在 |
 | `tickets` | `.scratch/<feature>/spec.md` 存在且 ≥ 200 字符 |
 | `implement` | `.scratch/<feature>/issues/` 下至少 1 个 `.md` |
-| `done` | 说明实现完成、评审通过、改动已提交 |
+| `done` | 所有 `.scratch/<feature>/issues/*.md` 的 `Status:` 都是 `done`，且当前分支已推送到上游（没有未推送的提交） |
 
-前置条件只校验**能校验的部分**（文件是否存在、内容是否够量、evidence 是否非空）。它不假装验证「测试真跑过了」——那句证据由模型自己写，你能在 `flow.json` 的 history 里看到它。
+`done`（收尾）是**自动**到达的：一步结束后检查这两项，满足就由宿主写 `flow.json`、把阶段投影到 `收尾`，不需要模型再调用 `flow_stage advance`。到达时宿主还会在会话里注入一条来源为 `matt-flow` 的上下文通知（不是用户消息），让模型知道该做最后汇报；它不会放行 `flow_ask` 的等待。推送检查只看当前分支的上游和 `@{u}..HEAD`（只读地跑 `git rev-parse` / `git rev-list`），不要求整个工作区干净——别的会话可能还留着未提交的改动。
+
+任务单的 `Status: done` 是「编码完成、评审完成、已提交推送」的记录；这里和其它前置条件一样只校验**能校验的部分**，不假装验证「测试真跑过了」。其余阶段看文件是否存在、内容是否够量、evidence 是否非空；evidence 由模型自己写，留在 `flow.json` 的 history 里。
 
 ### 接手别人做了一半的活
 
@@ -230,7 +232,7 @@ npx -y skills@latest add mattpocock/skills -g -a universal -s <缺失的技能�
 
 - **`index.js` 改动**：必须重启 DSH。预设子树持有的模块在 Node 的 ESM 缓存里，`install_bundle` 会返回 `restart-required`（原因 `unmanaged-plugin`），热重载换不掉已加载的代码。重启后看系统临时目录的 `dsh-matt-flow-load.log` 确认版本号（macOS/Linux 在 `/tmp`，Windows 在 `%TEMP%`）。
 - **`client.js` 改动**：先 `node --check client.js`，再刷新页面。浏览器侧模块由 `dsh.client` 清单扫描后加载，不刷新拿不到新模块；注册成功后可在 `conversation.chat.node` 的 occupant 里看到 `matt-flow-decision`，`tool.call.toolview` 里的 `flow_ask` 只剩一行提示。
-- **改完先跑一遍**：`npm test`（约 1 秒，7 个文件，不依赖网络）。
+- **改完先跑一遍**：`npm test`（约 5 秒，8 个文件，不依赖网络）。
 
 ### 排障
 

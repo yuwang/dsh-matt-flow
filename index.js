@@ -17,6 +17,7 @@
  * @module dsh-matt-flow
  */
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -25,7 +26,7 @@ import { join } from 'node:path'
 export const name = 'matt-flow'
 
 /** Bumped with package.json; the startup breadcrumbs carry it so a stale module is visible. */
-const PLUGIN_VERSION = '0.7.8'
+const PLUGIN_VERSION = '0.8.0'
 
 /** Startup breadcrumbs, so a "never started" report can be told apart from a silent no-op. */
 const LOG_DIR = tmpdir()
@@ -129,6 +130,8 @@ const TRACKER_DOC = 'docs/agents/issue-tracker.md'
 const TRACKER_MIN_CHARS = 40
 const SPEC_MIN_CHARS = 200
 const EVIDENCE_MIN_CHARS = 8
+/** The source kind of a context notice the host injects after an automatic 收尾. */
+const FLOW_SOURCE = 'matt-flow'
 
 const FLOW_SECTION = `# Development workflow (Matt Pocock skill suite)
 
@@ -185,12 +188,14 @@ When a decision can be answered by picking one of two to four options, put it on
 Prefer \`flow_ask\` over the built-in \`ask_user_question\` whenever an answer needs both a choice and a value — "pick a naming strategy, then give me the actual name", "choose the retry policy, then the count". The built-in card advances the moment a single choice is clicked, so the user never reaches the field; and in a single-select question its text answer clears the choice, so the two cannot be given together. \`flow_ask\` keeps them separate: the option and the note are submitted as one batch. Reserve \`ask_user_question\` for a plain choice with nothing to add.
 2. **spec** — agree the test boundaries with the user first, then write \`.scratch/<feature>/spec.md\`: problem, solution, user stories, decisions, test boundaries, out of scope. Base it on the settled decisions; do not re-interview.
 3. **tickets** — draft the breakdown, then put the granularity to the user before writing any file: how many tickets, and whether each one is small enough to finish in one fresh context window. Only after their answer to the card arrives and they agree, write \`.scratch/<feature>/issues/NN-slug.md\`. One vertical slice per ticket that leaves the product working, each declaring \`blocked-by:\`. When you write Chinese, name one ticket 任务单 and the stage 任务. Never write 拆票, 工单, or use 票 as shorthand — 工单 reads as a support ticket, and the other two are not words.
-4. **implement** — one ticket per pass. Load \`tdd\`; work at the pre-agreed seams; typecheck and run that ticket's tests; no scope creep. Review is part of this stage, not a stage of its own: review a ticket (load \`code-review\` for both axes — Standards and Spec) and commit as you finish it, or let a subagent review while you start the next ticket. Move to \`done\` only when every ticket is implemented, reviewed and committed.
+4. **implement** — one ticket per pass. Load \`tdd\`; work at the pre-agreed seams; typecheck and run that ticket's tests; no scope creep. Review is part of this stage, not a stage of its own: review a ticket (load \`code-review\` for both axes — Standards and Spec) and commit and push as you finish it, or let a subagent review while you start the next ticket. Set a ticket's \`**Status:**\` to \`done\` only after it is implemented, reviewed, committed and pushed. The move to \`done\` is automatic: once every ticket's Status is done and the current branch is pushed, the host advances the stage itself. Do not call \`flow_stage advance\` to reach \`done\`.
 5. **done** — wrap up: confirm every ticket is closed, nothing is left uncommitted, and say what the round produced. This is a record of an ending, not more work.
 
 ## Gates
 
 \`flow_stage\` owns the phase. Call it with \`action: "status"\` before starting a phase, and \`action: "advance"\` only when that phase's exit criterion is true; it refuses skipped stages and missing artifacts. When a session picks up work another one started — after \`handoff\`, or in a fresh context window — call \`action: "resume"\` instead of replaying the earlier phases: it reads the files on disk and records the stage they prove, and it never moves the record backwards. Stages: grill → spec → tickets → implement → done. Review is not a stage: a ticket is reviewed and committed as it is finished, and a subagent may review while the next ticket is already under way. There is no separate "idea" stage either: a feature enters at \`grill\`.
+
+Entering \`done\` is automatic and does not need your \`flow_stage\` call. Once every ticket's \`Status:\` is \`done\` and the current branch is pushed (it has an upstream and no commits ahead of it), the host advances the stage itself. A manual \`advance\` to \`done\` is accepted only when those same checks pass.
 
 Leaving \`grill\` for \`spec\` needs both the settled decisions in your evidence and \`docs/agents/issue-tracker.md\`. Without that file the step is refused; write it, defaulting to local markdown.
 
@@ -248,6 +253,132 @@ async function countTickets(issuesDir) {
     if (error && error.code === 'ENOENT') return 0
     throw error
   }
+}
+
+/**
+ * Read the Status line from one ticket file. Tickets use a bold label
+ * (`**Status:** done`) as written by the to-tickets template, but a plain
+ * `Status: done` is accepted too, as is other colon punctuation.
+ * @param {string} text ticket file contents
+ * @returns {string | null} lower-cased status text, or null when absent
+ */
+function ticketStatus(text) {
+  if (typeof text !== 'string') return null
+  const line = text.split(/\r?\n/).find((candidate) => (
+    /^\s*\*{0,2}\s*status\b/i.test(candidate) && /[:：]/.test(candidate)
+  ))
+  if (!line) return null
+  const value = line.slice(line.search(/[:：]/) + 1).replace(/\*/g, '').replace(/`/g, '').trim().toLowerCase()
+  return value.length > 0 ? value : null
+}
+
+/**
+ * Read every markdown ticket's status, in file-name order.
+ * @param {string} issuesDir absolute issues directory
+ * @returns {Promise<Array<{file: string, status: string | null}>>}
+ */
+async function readTicketStatuses(issuesDir) {
+  let entries
+  try {
+    entries = await readdir(issuesDir, { withFileTypes: true })
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return []
+    throw error
+  }
+  const files = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+    .map((entry) => entry.name)
+    .sort()
+  const tickets = []
+  for (const file of files) {
+    const text = await readFile(join(issuesDir, file), 'utf8')
+    tickets.push({ file, status: ticketStatus(text) })
+  }
+  return tickets
+}
+
+/**
+ * Run git in one repository directory, without a shell.
+ * @param {string} cwd repository directory
+ * @param {string[]} args git arguments
+ * @returns {Promise<{ok: boolean, stdout: string, stderr: string}>}
+ */
+function runGit(cwd, args) {
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn('git', ['-C', cwd, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      resolve({ ok: false, stdout: '', stderr: String(error) })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let timer
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      finish({ ok: false, stdout, stderr: stderr || 'git timed out' })
+    }, 10_000)
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.on('error', (error) => finish({ ok: false, stdout, stderr: String(error) }))
+    child.on('close', (code) => finish({ ok: code === 0, stdout, stderr }))
+  })
+}
+
+/**
+ * Whether the current branch is pushed: it has an upstream and no commits
+ * ahead of it. Uncommitted work outside the feature may belong to another
+ * session, so the working tree is deliberately not part of this check.
+ * @param {string} cwd repository directory
+ * @returns {Promise<{ready: boolean, requirement: string}>}
+ */
+async function readPushState(cwd) {
+  const inside = await runGit(cwd, ['rev-parse', '--is-inside-work-tree'])
+  if (!inside.ok || inside.stdout.trim() !== 'true') {
+    return { ready: false, requirement: '这里不是 git 仓库，无法确认已提交推送' }
+  }
+  const upstream = await runGit(cwd, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
+  if (!upstream.ok) {
+    return { ready: false, requirement: '当前分支还没有上游：先推送并设置上游（git push -u）' }
+  }
+  const ahead = await runGit(cwd, ['rev-list', '--count', '@{u}..HEAD'])
+  const count = ahead.ok ? Number.parseInt(ahead.stdout.trim(), 10) : Number.NaN
+  if (!Number.isFinite(count)) {
+    return { ready: false, requirement: '读不到当前分支与上游的差异' }
+  }
+  if (count > 0) {
+    return { ready: false, requirement: `还有 ${count} 个提交没有推送：先 git push` }
+  }
+  return { ready: true, requirement: `已推送：${upstream.stdout.trim()}` }
+}
+
+/**
+ * The objective precondition for 收尾: every ticket says Status: done, and the
+ * current branch is pushed. A ticket marked done is the record that it was
+ * implemented and reviewed; this function can only check the record and git.
+ * @param {string} cwd repository directory the session works in
+ * @param {string} dir absolute feature directory
+ * @returns {Promise<{ready: boolean, requirement: string}>}
+ */
+async function doneVerdict(cwd, dir) {
+  const tickets = await readTicketStatuses(join(dir, 'issues'))
+  if (tickets.length === 0) {
+    return { ready: false, requirement: '还没有任务单，先写 .scratch/<feature>/issues/NN-slug.md' }
+  }
+  const open = tickets.filter((ticket) => ticket.status !== 'done')
+  if (open.length > 0) {
+    const list = open.map((ticket) => `${ticket.file}（${ticket.status ?? '没有 Status 行'}）`).join('、')
+    return { ready: false, requirement: `还有 ${open.length} 张任务单未 done：${list}` }
+  }
+  return readPushState(cwd)
 }
 
 /**
@@ -318,9 +449,7 @@ async function checkGate(target, cwd, dir, evidence) {
       : { ready: false, requirement: `先把任务拆开，写进 ${join(dir, 'issues')}/` }
   }
   if (target === 'done') {
-    return said.length >= EVIDENCE_MIN_CHARS
-      ? { ready: true, requirement: '实现完成，评审通过，改动已提交' }
-      : { ready: false, requirement: '先做完实现并评审（标准与规范两个维度），再提交' }
+    return doneVerdict(cwd, dir)
   }
   return { ready: true, requirement: '没有前置条件' }
 }
@@ -408,7 +537,7 @@ function buildTool(ctx) {
   return {
     name: 'flow_stage',
     description:
-      'Own the development phase of one feature and the precondition for each next stage. Call with action "status" before starting a phase, and action "advance" only once that phase is genuinely finished. Pick up work another session started with action "resume": it reads spec.md, decisions.md and issues/ and records the stage they prove. Forward moves are one stage at a time; moving back for rework is allowed. Artifacts live under .scratch/<feature>/ (spec.md, issues/NN-slug.md, flow.json).',
+      'Own the development phase of one feature and the precondition for each next stage. Call with action "status" before starting a phase, and action "advance" only once that phase is genuinely finished. Entering done is automatic once every ticket has Status: done and the current branch is pushed; do not call advance for done. Pick up work another session started with action "resume": it reads spec.md, decisions.md and issues/ and records the stage they prove. Forward moves are one stage at a time; moving back for rework is allowed. Artifacts live under .scratch/<feature>/ (spec.md, issues/NN-slug.md, flow.json).',
     parameters: TOOL_PARAMETERS,
     output: {
       schema: TOOL_OUTPUT_SCHEMA,
@@ -1019,13 +1148,30 @@ const FLOW_STATE_SCHEMA = {
 const FLOW_PROJECTION = {
   key: 'matt-flow',
   stateSchema: FLOW_STATE_SCHEMA,
-  stateVersion: 3,
+  stateVersion: 4,
   init: () => ({ pendingCallId: null, flow: null, pendingAskCallId: null, awaitingReply: false }),
   apply: (state, event) => {
     // A human reply answers the open card. Time-context notices also arrive as
     // user/message with role user; only source.kind === 'user' is the human.
     if (event.type === 'user/message') {
       const source = event.data && event.data.source
+      // After 收尾 the host injects one notice on the user surface (so the next
+      // model request learns of the automatic move). It is not a human answer:
+      // its source kind is this plugin's, not `user`.
+      if (source && source.kind === FLOW_SOURCE && source.stage === 'done' && typeof source.feature === 'string') {
+        const base = state.flow && state.flow.feature === source.feature
+          ? state.flow
+          : { feature: source.feature, gates: [] }
+        return {
+          ...state,
+          flow: {
+            ...base,
+            stage: 'done',
+            next: null,
+            gates: Array.isArray(source.gates) ? source.gates : base.gates ?? [],
+          },
+        }
+      }
       if (!state.awaitingReply || !source || source.kind !== 'user') return state
       return { ...state, awaitingReply: false, pendingAskCallId: null }
     }
@@ -1090,6 +1236,98 @@ const FLOW_PROJECTION = {
   },
 }
 
+/**
+ * Read this plugin's view for one session. `getProjections` is the current
+ * method; `snapshot` is its deprecated alias, kept for older DSH builds.
+ * @param {object} ctx plugin context
+ * @param {object} session live session
+ * @returns {unknown} the `matt-flow` view, or undefined when unavailable
+ */
+function flowViewOf(ctx, session) {
+  const service = ctx.get('sessionProjections')
+  if (!service) return undefined
+  try {
+    const read = typeof service.getProjections === 'function'
+      ? service.getProjections.bind(service)
+      : typeof service.snapshot === 'function'
+        ? service.snapshot.bind(service)
+        : null
+    if (!read) return undefined
+    const snapshot = read(session, ['matt-flow'])
+    return snapshot && snapshot.values ? snapshot.values['matt-flow'] : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * If `implement` has met the 收尾 precondition, write flow.json and emit the
+ * log-only event that moves the projection to done. Called after a step settles,
+ * when the files and git state of the step are visible.
+ * @param {object} ctx plugin context
+ * @param {object} session live session whose event settled
+ * @returns {Promise<boolean>} whether the stage was advanced
+ */
+async function tryAutoDone(ctx, session) {
+  const view = flowViewOf(ctx, session)
+  if (!view || view.stage !== 'implement' || typeof view.feature !== 'string') return false
+  const cwd = resolveCwd(ctx, { agent: { session } })
+  const root = join(cwd, FEATURE_ROOT, view.feature)
+  const verdict = await doneVerdict(cwd, root)
+  if (!verdict.ready) return false
+  const stateFile = join(root, 'flow.json')
+  const state = await readState(stateFile)
+  if (!state) return false
+  const recorded = normalizeStage(state.stage)
+  // A previous attempt can have written the record and then failed to append
+  // its event; when the projected stage is still implement, heal that gap.
+  if (recorded !== 'implement' && recorded !== 'done') return false
+  if (recorded === 'implement') {
+    const now = new Date().toISOString()
+    const history = Array.isArray(state.history) ? state.history : []
+    history.push({
+      from: 'implement',
+      to: 'done',
+      at: now,
+      evidence: `自动收尾：所有任务单均为 done，且当前分支已推送（${verdict.requirement}）`,
+    })
+    await writeFile(
+      stateFile,
+      JSON.stringify({ feature: view.feature, stage: 'done', updatedAt: now, history }, null, 2) + '\n',
+      'utf8'
+    )
+  }
+  let gates = []
+  try { gates = await describeGates('done', cwd, root) } catch { /* derived detail, not required */ }
+  // Inject context on the user surface so the very next model request learns
+  // of the move and can do the wrap-up. The source is this plugin's kind (not
+  // `user`), so flow_ask never mistakes it for a human answer. The notice also
+  // gives the projection its event: it is what moves the dock to 收尾.
+  const message = {
+    role: 'user',
+    id: randomUUID(),
+    content: [{
+      type: 'text',
+      text: `Host notice (not from the user): in ${view.feature}, every ticket is Status: done and the current branch is pushed. matt-flow has advanced the stage to done automatically. Wrap up: confirm every ticket is closed, nothing is left uncommitted, and say what the round produced. Do not call flow_stage advance to done.`,
+    }],
+    source: {
+      kind: FLOW_SOURCE,
+      form: 'notice',
+      summary: `自动收尾：${view.feature} 全部任务单已 done`,
+      feature: view.feature,
+      stage: 'done',
+      gates,
+    },
+  }
+  try {
+    session.append('user/message', message, { surfaceOp: 'append' })
+  } catch (error) {
+    mark(APPLY_LOG, `auto done: could not append the context notice: ${error && error.message}`)
+  }
+  mark(APPLY_LOG, `auto done: ${view.feature}`)
+  return true
+}
+
 export function apply(ctx, config) {
   mark(APPLY_LOG, `apply entered v${PLUGIN_VERSION}`)
 
@@ -1139,21 +1377,33 @@ export function apply(ctx, config) {
       if (!exec || exec.name === 'flow_ask') return undefined
       const session = exec.agent && exec.agent.session
       if (!session) return undefined
-      const service = ctx.get('sessionProjections')
-      if (!service || typeof service.snapshot !== 'function') return undefined
-      let view
-      try {
-        const snapshot = service.snapshot(session, ['matt-flow'])
-        view = snapshot && snapshot.values ? snapshot.values['matt-flow'] : undefined
-      } catch {
-        return undefined
-      }
+      const view = flowViewOf(ctx, session)
       if (!view || view.awaitingReply !== true) return undefined
       return 'flow_ask is waiting for the user\'s answer: stop and wait for their next message before calling any tool.'
     }), 'dsh-matt-flow: flow_ask wait guard')
     mark(APPLY_LOG, 'flow_ask wait guard registered')
   } else {
     mark(APPLY_LOG, 'no tools.guard; flow_ask waits only via concludeTurn')
+  }
+
+  // 收尾 is not a phase the model has to remember to advance. Once the last
+  // step settles, look at the tickets and the pushed branch; if every ticket
+  // is done, move there. A step boundary is enough: a status edit and a push
+  // are each a tool result, so the step they finish is the check point.
+  if (typeof ctx.on === 'function') {
+    const busy = new WeakSet()
+    ctx.on('session/event', (session, event) => {
+      if (!session || !event) return
+      if (event.type !== 'step/end' && event.type !== 'turn/end') return
+      if (busy.has(session)) return
+      busy.add(session)
+      void tryAutoDone(ctx, session)
+        .catch((error) => mark(APPLY_LOG, `auto done check failed: ${error && error.message}`))
+        .finally(() => busy.delete(session))
+    })
+    mark(APPLY_LOG, 'auto done watcher registered')
+  } else {
+    mark(APPLY_LOG, 'no ctx.on; auto done watcher unavailable')
   }
 
   // A refusal, not a hint. Until the repo configuration exists, every tool but

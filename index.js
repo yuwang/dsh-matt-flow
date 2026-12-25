@@ -26,7 +26,7 @@ import { join } from 'node:path'
 export const name = 'matt-flow'
 
 /** Bumped with package.json; the startup breadcrumbs carry it so a stale module is visible. */
-const PLUGIN_VERSION = '0.8.0'
+const PLUGIN_VERSION = '0.8.1'
 
 /** Startup breadcrumbs, so a "never started" report can be told apart from a silent no-op. */
 const LOG_DIR = tmpdir()
@@ -172,6 +172,7 @@ If the catalog above does not list them, the suite is not installed. \`flow_stag
 
 Initialisation is **not** your decision and not a question you put to the user: \`flow_stage\` performs it on first use.
 
+- In a Matt Flow session, \`flow_stage\` is the **first** tool call — before any read, search, shell command, edit or todo list. Until it has created a phase, the host refuses every other tool. Call it with \`action: "status"\` and a feature slug picked for this work; do not spend a step looking around first.
 - Before it writes anything, the user gets an approval prompt that names the exact work: the skills to install and the files to create. If they refuse, nothing is written and the call fails — say what stopped and wait for their instruction rather than retrying.
 - It installs any missing skills first, because the templates it copies live in that package.
 - It writes the per-repo configuration \`setup-matt-pocock-skills\` scaffolds: \`docs/agents/issue-tracker.md\`, \`docs/agents/domain.md\`, \`docs/agents/triage-labels.md\` when the triage skill is installed, and the \`## Agent skills\` block in CLAUDE.md (or AGENTS.md).
@@ -537,7 +538,7 @@ function buildTool(ctx) {
   return {
     name: 'flow_stage',
     description:
-      'Own the development phase of one feature and the precondition for each next stage. Call with action "status" before starting a phase, and action "advance" only once that phase is genuinely finished. Entering done is automatic once every ticket has Status: done and the current branch is pushed; do not call advance for done. Pick up work another session started with action "resume": it reads spec.md, decisions.md and issues/ and records the stage they prove. Forward moves are one stage at a time; moving back for rework is allowed. Artifacts live under .scratch/<feature>/ (spec.md, issues/NN-slug.md, flow.json).',
+      'Own the development phase of one feature and the precondition for each next stage. Call with action "status" before starting a phase (it is the first tool call of a Matt Flow session), and action "advance" only once that phase is genuinely finished. Entering done is automatic once every ticket has Status: done and the current branch is pushed; do not call advance for done. Pick up work another session started with action "resume": it reads spec.md, decisions.md and issues/ and records the stage they prove. Forward moves are one stage at a time; moving back for rework is allowed. Artifacts live under .scratch/<feature>/ (spec.md, issues/NN-slug.md, flow.json).',
     parameters: TOOL_PARAMETERS,
     output: {
       schema: TOOL_OUTPUT_SCHEMA,
@@ -1237,6 +1238,24 @@ const FLOW_PROJECTION = {
 }
 
 /**
+ * Whether one live session runs this package's preset. The initialisation
+ * guard must never leak into sessions of other presets; a session that has no
+ * readable preset is left alone.
+ * @param {object} ctx plugin context
+ * @param {object} session live session
+ * @returns {boolean} true only when the preset service names matt-flow
+ */
+function isMattFlowSession(ctx, session) {
+  const presets = ctx.get('agentPresets')
+  if (!presets || typeof presets.presetForSession !== 'function') return false
+  try {
+    return presets.presetForSession(session) === 'matt-flow'
+  } catch {
+    return false
+  }
+}
+
+/**
  * Read this plugin's view for one session. `getProjections` is the current
  * method; `snapshot` is its deprecated alias, kept for older DSH builds.
  * @param {object} ctx plugin context
@@ -1384,6 +1403,24 @@ export function apply(ctx, config) {
     mark(APPLY_LOG, 'flow_ask wait guard registered')
   } else {
     mark(APPLY_LOG, 'no tools.guard; flow_ask waits only via concludeTurn')
+  }
+
+  // A Matt Flow session has no phase until flow_stage has created one; the
+  // progress chip reads the projection, so it is absent too. Without this
+  // refusal the model can decide a direct request needs no workflow and write
+  // the whole change with no state at all. Allow only the tool that creates
+  // the state (and its read-only skill check) until then.
+  if (typeof tools.guard === 'function') {
+    ctx.effect(() => tools.guard((exec) => {
+      if (!exec || exec.name === 'flow_stage' || exec.name === 'flow_skills') return undefined
+      const session = exec.agent && exec.agent.session
+      if (!session) return undefined
+      if (!isMattFlowSession(ctx, session)) return undefined
+      const view = flowViewOf(ctx, session)
+      if (view && typeof view.stage === 'string') return undefined
+      return 'matt-flow has no phase for this session yet. Call flow_stage { action: "status", feature: "<feature-slug>" } first; every other tool stays refused until the workflow has a state.'
+    }), 'dsh-matt-flow: initialisation guard')
+    mark(APPLY_LOG, 'initialisation guard registered')
   }
 
   // 收尾 is not a phase the model has to remember to advance. Once the last

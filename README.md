@@ -143,6 +143,8 @@ dsh plugin --profile desktop add /path/to/dsh-matt-flow
 | `implement` | `.scratch/<feature>/issues/` 下至少 1 个 `.md` |
 | `done` | 所有 `.scratch/<feature>/issues/*.md` 的 `Status:` 都是 `done`，且当前分支已推送到上游（没有未推送的提交） |
 
+新会话还有一个宿主兜底：在 `flow_stage` 第一次调用、把阶段状态建出来之前，Matt Flow 会话里的其它工具调用会被一律拒绝（只放行 `flow_stage` 和 `flow_skills`）。模型必须先 `flow_stage status` 建出状态，输入框的进度胶囊也才会出现——提示词只是软约束，这一步少了，模型可能直接开始写代码，整个流程和进度条都不会有。
+
 `done`（收尾）是**自动**到达的：一步结束后检查这两项，满足就由宿主写 `flow.json`、把阶段投影到 `收尾`，不需要模型再调用 `flow_stage advance`。到达时宿主还会在会话里注入一条来源为 `matt-flow` 的上下文通知（不是用户消息），让模型知道该做最后汇报；它不会放行 `flow_ask` 的等待。推送检查只看当前分支的上游和 `@{u}..HEAD`（只读地跑 `git rev-parse` / `git rev-list`），不要求整个工作区干净——别的会话可能还留着未提交的改动。
 
 任务单的 `Status: done` 是「编码完成、评审完成、已提交推送」的记录；这里和其它前置条件一样只校验**能校验的部分**，不假装验证「测试真跑过了」。其余阶段看文件是否存在、内容是否够量、evidence 是否非空；evidence 由模型自己写，留在 `flow.json` 的 history 里。
@@ -219,7 +221,7 @@ npx -y skills@latest add mattpocock/skills -g -a universal -s <缺失的技能�
 
 ## 已知边界
 
-- **不接管模型行为**：提示词是强约束、不是硬约束。真正的强制只有 `flow_stage` 的前置条件——模型完全可以绕过它直接改代码。要更强的约束，得再加 `ctx.tools.guard()`。
+- **不接管模型行为**：提示词是强约束、不是硬约束。真正的强制只有 `flow_stage` 的前置条件，以及两个 `ctx.tools.guard()`（`flow_ask` 等待时、阶段状态尚未建立时）——模型仍可以绕过流程直接改代码，只是要先通过 `flow_stage`。
 - **预设即快照**：插件集复制自官方 `standard` 预设。DSH 升级后 `standard` 若增删插件，这个预设不会自动跟随；升级后建议对照 `@deepseek-ai/dsh-web-app/presets/standard.patch.yml` 同步一次。
 - **UI 有限**：只有一个状态胶囊（输入框工具行）+ 决策卡，没有任务看板。
 - **resume 只认本地文件**：它按 `.scratch/<feature>/` 里的 `decisions.md`、`spec.md`、`issues/*.md` 推断阶段。任务单若在 GitHub Issues 或 Linear 上，读不到，只能停在 `spec`。
@@ -232,7 +234,7 @@ npx -y skills@latest add mattpocock/skills -g -a universal -s <缺失的技能�
 
 - **`index.js` 改动**：必须重启 DSH。预设子树持有的模块在 Node 的 ESM 缓存里，`install_bundle` 会返回 `restart-required`（原因 `unmanaged-plugin`），热重载换不掉已加载的代码。重启后看系统临时目录的 `dsh-matt-flow-load.log` 确认版本号（macOS/Linux 在 `/tmp`，Windows 在 `%TEMP%`）。
 - **`client.js` 改动**：先 `node --check client.js`，再刷新页面。浏览器侧模块由 `dsh.client` 清单扫描后加载，不刷新拿不到新模块；注册成功后可在 `conversation.chat.node` 的 occupant 里看到 `matt-flow-decision`，`tool.call.toolview` 里的 `flow_ask` 只剩一行提示。
-- **改完先跑一遍**：`npm test`（约 5 秒，8 个文件，不依赖网络）。
+- **改完先跑一遍**：`npm test`（约 6 秒，9 个文件，不依赖网络）。
 
 ### 排障
 
